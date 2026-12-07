@@ -1,0 +1,148 @@
+name: Build cfsolve rolling release
+
+on:
+  schedule:
+    - cron: "13 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Rebuild even if upstream commit SHA is unchanged
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cfsolve-rolling-build
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_build: ${{ steps.cmp.outputs.should_build }}
+      upstream_sha: ${{ steps.cmp.outputs.upstream_sha }}
+      short_sha: ${{ steps.cmp.outputs.short_sha }}
+    steps:
+      - name: Check upstream HEAD vs latest release
+        id: cmp
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          FORCE: ${{ inputs.force || 'false' }}
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(git ls-remote https://github.com/chris124567/cfsolve.git refs/heads/master | awk '{print $1}')
+          SHORT_SHA="${UPSTREAM_SHA:0:12}"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+          LATEST_TAG=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1 --json tagName --jq '.[0].tagName // ""' || true)
+          echo "Upstream HEAD: $UPSTREAM_SHA (short=$SHORT_SHA), latest tag: ${LATEST_TAG:-none}, force=$FORCE"
+
+          if [ "$FORCE" = "true" ] || [ "$LATEST_TAG" != "build-${SHORT_SHA}" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout upstream chris124567/cfsolve
+        uses: actions/checkout@v4
+        with:
+          repository: chris124567/cfsolve
+          ref: ${{ needs.check.outputs.upstream_sha }}
+          path: upstream
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream
+
+      - name: Build release binaries
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          cargo build --release --bins
+          ls -lh target/release/
+
+      - name: Package bundle, manifest and checksums
+        env:
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist/pkg/bin dist/pkg/profiles
+          BUILT_BINS=""
+          for b in cfsolve challenge capture-proxy; do
+            if [ -x "upstream/target/release/$b" ]; then
+              cp -a "upstream/target/release/$b" "dist/pkg/bin/$b"
+              strip "dist/pkg/bin/$b" || true
+              BUILT_BINS="${BUILT_BINS} ${b}"
+            fi
+          done
+          [ -n "$BUILT_BINS" ] || { echo "No binaries built!" >&2; exit 1; }
+          if [ -d upstream/profiles ]; then
+            cp -a upstream/profiles/. dist/pkg/profiles/
+          fi
+          BUILT_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          python3 - <<'PY' > dist/manifest.json
+          import hashlib, json, os
+          from pathlib import Path
+          bins = {}
+          for p in sorted(Path("dist/pkg/bin").iterdir()):
+              if p.is_file():
+                  bins[p.name] = {
+                      "size": p.stat().st_size,
+                      "sha256": hashlib.sha256(p.read_bytes()).hexdigest(),
+                  }
+          profiles = sorted(str(p.relative_to("dist/pkg/profiles")) for p in Path("dist/pkg/profiles").rglob("*") if p.is_file())
+          manifest = {
+              "upstream_repo": "chris124567/cfsolve",
+              "upstream_sha": os.environ["UPSTREAM_SHA"],
+              "short_sha": os.environ["SHORT_SHA"],
+              "tag": f"build-{os.environ['SHORT_SHA']}",
+              "built_at": os.environ.get("BUILT_AT", ""),
+              "arch": "linux-x86_64",
+              "binaries": bins,
+              "profiles": profiles,
+          }
+          print(json.dumps(manifest, indent=2))
+          PY
+          cp dist/manifest.json dist/pkg/manifest.json
+          tar -czf dist/cfsolve-linux-x86_64.tar.gz -C dist/pkg .
+          (cd dist && sha256sum cfsolve-linux-x86_64.tar.gz manifest.json > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - name: Publish GitHub Release & prune old releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_SHA: ${{ needs.check.outputs.upstream_sha }}
+          SHORT_SHA: ${{ needs.check.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          TAG="build-${SHORT_SHA}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release delete "$TAG" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          fi
+          gh release create "$TAG" \
+            dist/cfsolve-linux-x86_64.tar.gz \
+            dist/manifest.json \
+            dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "cfsolve ${SHORT_SHA}" \
+            --notes "Automated build of chris124567/cfsolve@${UPSTREAM_SHA} (linux-x86_64)." \
+            --latest
+
+          # Keep latest 5 releases
+          gh release list --repo "$GITHUB_REPOSITORY" --limit 20 --json tagName --jq '.[5:][].tagName' | while read -r old; do
+            [ -n "$old" ] && gh release delete "$old" --repo "$GITHUB_REPOSITORY" --yes --cleanup-tag || true
+          done
